@@ -12,6 +12,8 @@
 Options for reload:
   --max=N         stop after N VMs, run again to continue
   --min-free=G    stop when less than G GiB of host memory is available
+  --reserve=G     memory that must stay free on the host while a VM is reloaded
+                  (default 5% of the host's memory, at least 4 GiB)
   --parallel=N    channels for saving and loading (default 8, 1 = off)
   --keep-thp      do not touch transparent_hugepage/defrag during the reload
   --ignore-tc     continue when a VM loses traffic shaping that was set with tc
@@ -22,7 +24,7 @@ Memory is saved in /var/lib/libvirt/vhost-reload. Mount a tmpfs there to use RAM
 Log: /root/vhost-net-off.log. Old tc rules: /root/vhost-net-off-tc.txt. Without VM names, check and apply cover all VMs.
 No warranty. Test on a VM you can afford to lose.
 """
-import difflib, glob, os, re, signal, subprocess, sys, tempfile, time
+import difflib, glob, os, re, signal, struct, subprocess, sys, tempfile, time
 
 ENV = os.environ.get
 RUN_DIR = ENV("VHOST_RUN_DIR", "/run/libvirt/qemu")
@@ -115,6 +117,15 @@ def vhost_fds(vm):
 def outdated(vm):
     """Was the QEMU program replaced by an update after this VM started?"""
     return os.readlink(f"{PROC}/{qemu_pid(vm)}/exe").endswith(" (deleted)")
+
+
+def qemu_version(vm):
+    """The QEMU this VM runs in, which can be older than the one that is installed now."""
+    try:
+        m = re.search(r"version (\d+)\.(\d+)", run(f"{PROC}/{qemu_pid(vm)}/exe", "--version").stdout)
+    except (OSError, ValueError):
+        m = None
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
 
 
 def nested_on_amd(vm):
@@ -341,6 +352,43 @@ def reload_all(vms, opt):
         thp_restore(old)
 
 
+def edit_saved(path):
+    """Change the VM configuration inside a save file. Returns the old first part of the file.
+
+    Libvirt refuses to add a <driver> element to a network card that has none, although it does not
+    change anything for the guest. That goes for save --xml, restore --xml and save-image-define.
+    The layout is that of qemu_saveimage.c: a header, the configuration and a cookie in a block with
+    64 KiB to spare, and then the memory, which does not move."""
+    with open(path, "r+b") as f:
+        head = f.read(92)
+        magic, version, length, _, _, cookie_at = struct.unpack("=16s5I", head[:36])
+        if magic != b"LibvirtQemudSave" or version != 2 or not cookie_at < length < 64 << 20:
+            raise RuntimeError("unknown save file format")
+        block = f.read(length)
+        new = fix(block.split(b"\0")[0].decode("utf-8")).encode("utf-8") + b"\0"
+        cookie = block[cookie_at:].split(b"\0")[0] + b"\0" if cookie_at else b""
+        if len(block) != length or len(new + cookie) > length:
+            raise RuntimeError("no room for the new configuration")
+        f.seek(0)
+        f.write(head[:32] + struct.pack("=I", len(new) if cookie_at else 0) + head[36:]
+                + (new + cookie).ljust(length, b"\0"))
+    return head + block
+
+
+def restore(vm, state, mode, par, pid):
+    """Large VMs can need a while to exit after the save. Until then, their log file and disks are in use."""
+    end = time.time() + 180
+    while os.path.exists(f"{PROC}/{pid}") and time.time() < end:
+        time.sleep(0.1)
+    while True:
+        try:
+            return virsh("restore", state, mode, *par)
+        except RuntimeError as e:  # refused before anything was started, so the save file is still good
+            if "resource busy" not in str(e) or time.time() > end:
+                raise
+            time.sleep(1)
+
+
 def reload_vm(vm, channels, opt):
     state = os.path.join(STATE_DIR, vm + ".save")
     ram = on_tmpfs(STATE_DIR)
@@ -369,7 +417,7 @@ def reload_vm(vm, channels, opt):
         if fs.f_bavail * fs.f_frsize < mem * 1.1:
             raise RuntimeError(f"not enough space in {STATE_DIR} (needs {mem * 1.1 / GIB:.1f} GiB)")
         if ram:
-            need = mem * 1.1 + max(4 * GIB, meminfo("MemTotal") * 0.05)
+            need = mem * 1.1 + (opt["--reserve"] * GIB or max(4 * GIB, meminfo("MemTotal") * 0.05))
             if meminfo("MemAvailable") < need:
                 raise RuntimeError(f"not enough free host memory (needs {need / GIB:.1f} GiB)")
             if NUMA.search(live):
@@ -377,6 +425,14 @@ def reload_vm(vm, channels, opt):
                                    "Save it to disk, or stop and start it")
             if "<hard_limit" in live:
                 channels = 1  # with parallel channels, the file would count towards the VM's own limit
+        # QEMU 9.0.0 and 9.0.1 wipe the VM configuration in the file when they save in parallel,
+        # and then it cannot be restored. Fixed in 9.0.2, but stay on the safe side.
+        if channels > 1 and qemu_version(vm) < (9, 1):
+            say(f"            {vm} still runs an older QEMU, saving with one channel (slower)")
+            channels = 1
+        pid = qemu_pid(vm)
+        # Without a <driver> element, the configuration can only be changed in the save file
+        edit = any(MODEL.search(x) and not DRIVER.search(x) and not SKIP.match(x) for x in IFACE.findall(live))
         before = shaping(vm, keep=True)
     except (RuntimeError, OSError, ValueError) as e:
         say(f"[SKIPPED]   {vm}: {e}. VM not touched.")
@@ -393,7 +449,7 @@ def reload_vm(vm, channels, opt):
         with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-8") as f:
             f.write(xml)
             f.flush()
-            save = ["save", vm, state, "--xml", f.name, mode]
+            save = ["save", vm, state, mode] + ([] if edit else ["--xml", f.name])
             t0 = time.time()
             try:
                 virsh(*save, *(["--image-format", "sparse"] + par if par else []))
@@ -416,8 +472,20 @@ def reload_vm(vm, channels, opt):
             return "refused"
         say(f"[FAILED]    {vm}: save failed: {e}\n            Check: virsh domstate {vm}")
         return "failed"
+    if edit:
+        old = None
+        try:
+            old = edit_saved(state)
+            saved = virsh("save-image-dumpxml", state, "--security-info")
+            if fix(saved) != saved:
+                raise RuntimeError("the change did not take effect")
+        except (RuntimeError, OSError, ValueError, struct.error) as e:
+            say(f"            {vm}: could not change the save file ({e}), so it resumes with vhost-net")
+            if old:
+                with open(state, "r+b") as f:
+                    f.write(old)
     try:
-        virsh("restore", state, mode, *par)
+        restore(vm, state, mode, par, pid)
     except RuntimeError as e:
         say(f"[FAILED]    {vm}: restore failed: {e}")
         say(f"            The VM is now OFF. Its memory is still in {state}")
@@ -459,12 +527,12 @@ def main():
     # Old Python versions with LANG=C cannot print every VM name
     sys.stdout = open(sys.stdout.fileno(), "w", encoding="utf-8", errors="replace", closefd=False)
     cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
-    opt = {"--parallel": min(8, os.cpu_count() or 1), "--max": 0, "--min-free": 0,
+    opt = {"--parallel": min(8, os.cpu_count() or 1), "--max": 0, "--min-free": 0, "--reserve": 0,
            "--keep-thp": False, "--ignore-tc": False, "--outdated": False, "--force": False}
     vms = []
     for x in args:
         k, eq, v = x.partition("=")
-        if cmd == "reload" and k in ("--parallel", "--max", "--min-free") and v.isdigit() and int(v) > 0:
+        if cmd == "reload" and k in ("--parallel", "--max", "--min-free", "--reserve") and v.isdigit() and int(v) > 0:
             opt[k] = int(v)
         elif cmd == "reload" and x in ("--keep-thp", "--ignore-tc", "--outdated", "--force"):
             opt[x] = True

@@ -17,10 +17,13 @@ It does two things:
 ## Requirements
 
 - A KVM host managed by libvirt, root access and Python 3.6 or later. There are no other dependencies.
-- Libvirt 11.2 and QEMU 9.0 or later for the shortest pause. Older versions use one channel instead of eight, which is slower.
-- Free host memory: 1.1 times the memory of the VM, plus the larger of 4 GB or 5% of the host's memory. You can save to disk instead, but then the pause is much longer.
+- Libvirt 11.2 and QEMU 9.1 or later for the shortest pause. Older versions use one channel instead of eight, which is slower. What counts is the QEMU that the VM is running in, which can be older than the one you have installed. The script checks this for each VM.
+- Free host memory: 1.1 times the memory of the VM, plus the larger of 4 GB or 5% of the host's memory (change that part with `--reserve`). You can save to disk instead, but then the pause is much longer.
 
 Proxmox VE does not use libvirt, so this script does not work there. Version 9 already has a fixed package.
+
+> [!IMPORTANT]
+> Does the help text of your copy not mention `--reserve`? Then get the new version. Older versions of this script could lose the memory of a VM that still runs in QEMU 9.0.0 or 9.0.1, and then that VM has to be started cold.
 
 ## Usage
 
@@ -57,6 +60,7 @@ Reload one test VM, check it, and then do the rest in small groups:
 | `--max=N` | Stop after N VMs. Run it again to continue. |
 | `--min-free=G` | Stop when less than G GiB of host memory is available. |
 | `--parallel=N` | Number of channels for saving and loading (default 8, 1 = off). |
+| `--reserve=G` | Memory that must stay free on the host while a VM is reloaded (default 5%, at least 4 GiB). |
 | `--keep-thp` | Do not touch `transparent_hugepage/defrag` during the reload. |
 | `--ignore-tc` | Continue when a VM loses traffic shaping that was set with `tc`. |
 | `--outdated` | Also reload VMs that still run the QEMU from before an update. |

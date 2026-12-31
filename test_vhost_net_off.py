@@ -9,7 +9,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "vhost-net-off.py")
 
 FAKE_VIRSH = r'''#!%(python)s
-import json, os, re, shutil, subprocess, sys
+import json, os, re, shutil, struct, subprocess, sys, time
 W = os.environ["FAKE"]
 conf = json.load(open(W + "/conf.json"))
 a = sys.argv[3:]                                  # skip: -c qemu:///system
@@ -22,7 +22,10 @@ def spawn(vm, xml, hold=None):
     open(W + "/lastpid", "w").write(pid)
     fd = W + "/proc/" + pid + "/fd"
     os.makedirs(fd)
-    os.symlink("/usr/bin/qemu", W + "/proc/" + pid + "/exe")
+    exe = W + "/bin/qemu-" + pid
+    open(exe, "w").write("#!/bin/sh\necho 'QEMU emulator version " + conf.get("qemu", {}).get(vm, "10.1.0") + " (qemu-kvm)'\n")
+    os.chmod(exe, 0o755)
+    os.symlink(exe, W + "/proc/" + pid + "/exe")
     names = re.findall(r"<interface.*?</interface>", xml, re.S)
     n = sum("type='virtio'" in i and "vhostuser" not in i and "name='qemu'" not in i for i in names)
     if vm in conf.get("sticky", []):
@@ -73,7 +76,11 @@ elif cmd == "save":
     if vm in conf.get("save_breaks", []):
         os.remove(W + "/live/" + vm + ".xml")
         die("connection lost")
-    new, old = open(a[a.index("--xml") + 1]).read(), open(W + "/live/" + vm + ".xml").read()
+    old = open(W + "/live/" + vm + ".xml").read()
+    new = open(a[a.index("--xml") + 1]).read() if "--xml" in a else old
+    cards = lambda x: ["<driver" in i for i in re.findall(r"<interface.*?</interface>", x, re.S) if "type='virtio'" in i]
+    if cards(new) != cards(old):                  # what libvirt really does
+        die("unsupported configuration: Target device virtio options don't match the source")
     q = lambda x: re.findall(r"queues='(\d+)'", x)
     if q(new) != q(old):
         die("Target network card queues do not match source")
@@ -81,13 +88,33 @@ elif cmd == "save":
     if conf.get("slow"):
         subprocess.call(["sleep", str(conf["slow"])])
     with open(path, "wb") as f:
-        f.write(json.dumps([vm, new, "sparse" in a]).encode() + b"\n" + os.urandom(8 << 20))
+        xml, cookie = new.encode() + b"\0", b"<cookie/>\0"
+        size = len(xml + cookie) + (conf.get("room", 65536))
+        f.write(b"LibvirtQemudSave" + struct.pack("=5I", conf.get("version", 2), size, 1, 6 if "sparse" in a else 0, len(xml))
+                + bytes(56) + (xml + cookie).ljust(size, b"\0") + b"MEMORY" + os.urandom(8 << 20))
     os.remove(W + "/live/" + vm + ".xml")
     pid = open(W + "/run/" + vm + ".pid").read()
-    shutil.rmtree(W + "/proc/" + pid)
+    open(W + "/saved." + vm, "w").write(pid)
+    if conf.get("slow_exit"):
+        subprocess.Popen(["sh", "-c", "sleep 1; rm -r " + W + "/proc/" + pid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        shutil.rmtree(W + "/proc/" + pid)
     os.remove(W + "/run/" + vm + ".pid")
-elif cmd == "restore":
-    vm, xml, sparse = json.loads(open(a[1], "rb").readline().decode())
+elif cmd in ("restore", "save-image-dumpxml"):
+    data = open(a[1], "rb").read()
+    size, _, fmt, cookie = struct.unpack("=4I", data[20:36])
+    xml = data[92:92 + cookie].rstrip(b"\0").decode()
+    if data[:16] != b"LibvirtQemudSave" or data[92 + cookie:92 + size].rstrip(b"\0") != b"<cookie/>" or data[92 + size:98 + size] != b"MEMORY":
+        die("save file is damaged")
+    if cmd != "restore":
+        print(xml if "--security-info" in a and not conf.get("edit_ignored") else xml.replace("name='qemu'/>", "/>"))
+        sys.exit()
+    vm, sparse = re.search("<name>(.*?)<", xml).group(1), fmt == 6
+    n = len([c for c in open(W + "/calls") if json.loads(c)[0] == "restore"])
+    if n <= conf.get("busy", 0):
+        die("can't connect to virtlogd: Cannot open log file: 'x.log': Device or resource busy")
+    if any(os.path.isdir(W + "/proc/" + p) and not os.path.exists(W + "/live/" + vm + ".xml") and p == open(W + "/saved." + vm).read() for p in os.listdir(W + "/proc")):
+        die("Failed to get write lock")
     if vm in conf.get("restore_fails", []):
         die("restore broken")
     if ("--parallel-channels" in a) != sparse:
@@ -475,6 +502,58 @@ class Reload(Base):
         self.assertIn("Run again to continue with c", out)
         rc, out = self.run_script("reload", "--all", "--max=2")
         self.assertEqual([c[1] for c in self.calls("save")], ["a", "b", "c"])
+
+    def test_older_qemu_process_never_saves_in_parallel(self):
+        """QEMU 9.0.0 wipes the configuration in the save file, so the VM could not be restored."""
+        self.conf(qemu={"a": "9.0.0", "b": "8.2.0", "c": "9.1.0", "d": "10.0.3", "e": "11.1.3", "f": "?"})
+        for i, vm in enumerate("abcdef"):
+            self.ready(vm, mem_gib=1 + i)
+        rc, out = self.run_script("reload", "--all", "--parallel=8")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([(c[1], "sparse" in c) for c in self.calls("save")],
+                         [("a", False), ("b", False), ("c", True), ("d", True), ("e", True), ("f", False)])
+        self.assertIn("a still runs an older QEMU", out)
+
+    def test_card_without_driver_element(self):
+        """Libvirt refuses to add a <driver> element, so the save file has to be changed."""
+        self.vm("web", drivers=("none", "vhost", "none"), stored={"drivers": ("qemu", "qemu", "qemu")})
+        rc, out = self.run_script("reload", "web", "--parallel=8")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("--xml", self.calls("save")[0])
+        self.assertIn("sparse", self.calls("save")[0])
+        after, no_driver = self.read("live/web.xml"), lambda x: re.sub(r" *<driver name='(qemu|vhost)'[^>]*/>\n", "", x)
+        self.assertEqual(after.count("<driver name='qemu'/>"), 2)
+        self.assertEqual(after.count("<driver name='qemu' queues='4'/>"), 1)
+        self.assertEqual(no_driver(after), no_driver(domain("web", drivers=("none", "vhost", "none"))))
+        self.assertIn("passwd='secret'", self.read("live/web.xml"))
+        self.assertEqual(os.listdir(self.state), [])
+
+    def test_save_file_that_cannot_be_changed_is_put_back(self):
+        for conf in ({"room": 3}, {"version": 3}, {"edit_ignored": 1}):
+            self.conf(**conf)
+            self.vm("web", drivers=("none",), stored={"drivers": ("qemu",)})
+            rc, out = self.run_script("reload", "web")
+            self.assertEqual(rc, 1)
+            self.assertIn("could not change the save file", out)
+            self.assertIn("resumed, but still uses vhost-net", out)
+            self.assertEqual(self.read("live/web.xml"), domain("web", drivers=("none",)))
+            self.assertEqual(os.listdir(self.state), [])
+
+    def test_restore_waits_for_the_old_process(self):
+        self.ready("web")
+        self.conf(slow_exit=1, busy=2)
+        rc, out = self.run_script("reload", "web")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.calls("restore")), 3)
+
+    def test_reserve(self):
+        if not self.state.startswith("/dev/shm"):
+            self.skipTest("only when saving to RAM")
+        self.ready("web", mem_gib=2)
+        self.memory(available=8, total=500)
+        self.assertIn("not enough free host memory (needs 27.2 GiB)", self.run_script("reload", "web")[1])
+        self.assertIn("(needs 9.2 GiB)", self.run_script("reload", "web", "--reserve=7")[1])
+        self.assertEqual(self.run_script("reload", "web", "--reserve=5")[0], 0)
 
     def test_outdated_and_force(self):
         self.vm("new", drivers=("qemu",))
