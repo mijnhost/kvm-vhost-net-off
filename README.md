@@ -58,6 +58,7 @@ Reload one test VM, check it, and then do the rest in small groups:
 | `--min-free=G` | Stop when less than G GiB of host memory is available. |
 | `--parallel=N` | Number of channels for saving and loading (default 8, 1 = off). |
 | `--keep-thp` | Do not touch `transparent_hugepage/defrag` during the reload. |
+| `--ignore-tc` | Continue when a VM loses traffic shaping that was set with `tc`. |
 | `--outdated` | Also reload VMs that still run the QEMU from before an update. |
 | `--force` | Reload the VMs you name, even if there is no reason to. |
 
@@ -82,7 +83,13 @@ The script leaves these VMs alone and tells you why:
 - VMs that are tied to a NUMA node, when you save to RAM.
 - Transient VMs, VMs with an I/O error, and VMs that do not fit in memory.
 
-Network rules that you set outside libvirt (`tc`, nftables, your own scripts) can be gone after a reload, because the VM gets a new network device on the host. Check them after your test VM.
+## Check your speed limits
+
+A reloaded VM gets a new network device on the host. Libvirt puts back what it manages itself, but **traffic shaping that something else set with `tc` is gone**. Many control panels limit the speed of a VM this way, and only do so when the VM starts.
+
+The script writes the old rules to `/root/vhost-net-off-tc.txt` before each reload. It stops after the first VM that loses its shaping, so that you can find out how to put it back. Use `--ignore-tc` to continue anyway. It does not restore the rules itself, because every setup is different.
+
+Firewall rules that refer to the name of a network device need a check too.
 
 ## If a restore fails
 

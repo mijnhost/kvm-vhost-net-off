@@ -104,10 +104,12 @@ else:
 FAKE_TC = r'''#!%(python)s
 import os, sys
 W = os.environ["FAKE"]
-vm = sys.argv[-1][4:]                             # tap-<vm>
+vm = sys.argv[sys.argv.index("dev") + 1][4:]      # tap-<vm>
+if sys.argv[1] != "qdisc":
+    sys.exit()
 restored = os.path.exists(W + "/restored") and vm in open(W + "/restored").read().split()
 print("qdisc %s 0: root refcnt 2" % ("noqueue" if restored else "fq_codel"))
-if vm == "web" and not restored:
+if vm == "limited" and not restored:
     print("qdisc htb 1: root refcnt 2 r2q 10 default 0x1\nqdisc ingress ffff: parent ffff:fff1 ----------------")
 '''
 
@@ -150,7 +152,7 @@ class Base(unittest.TestCase):
         self.memory(64)
         self.conf()
         self.env = dict(os.environ, FAKE=self.w, PATH=self.path("bin") + ":" + os.environ["PATH"],
-                        VHOST_STATE=self.state, VHOST_LOG=self.path("log"), VHOST_MEMINFO=self.path("meminfo"),
+                        VHOST_STATE=self.state, VHOST_TC_RULES=self.path("tc-rules"), VHOST_LOG=self.path("log"), VHOST_MEMINFO=self.path("meminfo"),
                         VHOST_RUN_DIR=self.path("run"), VHOST_PROC=self.path("proc"), VHOST_THP=self.path("thp"),
                         VHOST_BACKUP=self.path("backup"), VHOST_KVM_STATS=self.path("kvm"))
 
@@ -496,12 +498,27 @@ class Reload(Base):
         self.assertFalse(any("--set" in c for c in self.calls("schedinfo")))
 
     def test_warns_when_traffic_shaping_is_lost(self):
-        self.ready("web")
+        self.ready("limited")
+        self.ready("db", mem_gib=2)
+        rc, out = self.run_script("reload", "--all", "--ignore-tc")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[WARNING]   limited: traffic shaping is gone (htb, ingress)", out)
+        self.assertEqual(out.count("[WARNING]"), 1)
+
+    def test_stops_when_traffic_shaping_is_lost(self):
+        self.ready("limited")
         self.ready("db", mem_gib=2)
         rc, out = self.run_script("reload", "--all")
-        self.assertEqual(rc, 0, out)
-        self.assertIn("[WARNING]   web: traffic shaping is gone (htb, ingress)", out)
-        self.assertEqual(out.count("[WARNING]"), 1)
+        self.assertEqual(rc, 1)
+        self.assertIn("[resumed]   limited", out)
+        self.assertIn("--ignore-tc", out)
+        self.assertEqual([c[1] for c in self.calls("save")], ["limited"])
+        self.assertEqual(self.read("thp"), "madvise")
+        rules = self.read("tc-rules")
+        self.assertIn("== limited tap-limited ", rules)
+        self.assertIn("qdisc htb 1: root", rules)
+        rc, out = self.run_script("reload", "--all")     # no shaping on db, so this continues
+        self.assertEqual([c[1] for c in self.calls("save")], ["limited", "db"])
 
     def test_names_that_are_not_ascii(self):
         self.ready("caf\u00e9")

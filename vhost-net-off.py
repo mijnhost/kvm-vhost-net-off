@@ -14,11 +14,12 @@ Options for reload:
   --min-free=G    stop when less than G GiB of host memory is available
   --parallel=N    channels for saving and loading (default 8, 1 = off)
   --keep-thp      do not touch transparent_hugepage/defrag during the reload
+  --ignore-tc     continue when a VM loses traffic shaping that was set with tc
   --outdated      also reload VMs that still run the QEMU from before an update
   --force         reload the VMs you name, even if there is no reason to
 
 Memory is saved in /var/lib/libvirt/vhost-reload. Mount a tmpfs there to use RAM.
-Log: /root/vhost-net-off.log. Without VM names, check and apply cover all VMs.
+Log: /root/vhost-net-off.log. Old tc rules: /root/vhost-net-off-tc.txt. Without VM names, check and apply cover all VMs.
 No warranty. Test on a VM you can afford to lose.
 """
 import difflib, glob, os, re, signal, subprocess, sys, tempfile, time
@@ -30,6 +31,7 @@ KVM_STATS = ENV("VHOST_KVM_STATS", "/sys/kernel/debug/kvm")
 BACKUP_ROOT = ENV("VHOST_BACKUP", "/root")
 STATE_DIR = ENV("VHOST_STATE", "/var/lib/libvirt/vhost-reload")
 LOG = ENV("VHOST_LOG", "/root/vhost-net-off.log")
+TC_RULES = ENV("VHOST_TC_RULES", "/root/vhost-net-off-tc.txt")
 THP = ENV("VHOST_THP", "/sys/kernel/mm/transparent_hugepage/defrag")
 MEMINFO = ENV("VHOST_MEMINFO", "/proc/meminfo")
 GIB = 2 ** 30
@@ -131,16 +133,22 @@ def nested_on_amd(vm):
     return False
 
 
-def shaping(vm):
+def shaping(vm, keep=False):
     """Traffic shaping (tc) on the host side of each network card."""
     found = []
     for iface in IFACE.findall(virsh("dumpxml", vm)):
         dev = re.search(r"<target dev=['\"]([^'\"]+)", iface)
         try:
             out = run("tc", "qdisc", "show", "dev", dev.group(1)).stdout if dev else ""
-        except OSError:  # tc is not installed
-            out = ""
-        found.append(set(re.findall(r"^qdisc (\S+)", out, re.M)) - {"noqueue", "mq", "pfifo_fast", "fq_codel", "fq"})
+            kinds = set(re.findall(r"^qdisc (\S+)", out, re.M)) - {"noqueue", "mq", "pfifo_fast", "fq_codel", "fq"}
+            if kinds and keep:  # the rules disappear with the device, so write them down first
+                rules = [out] + [run("tc", *x.split(), "dev", dev.group(1), *y.split()).stdout for x, y in
+                                 (("class show", ""), ("filter show", ""), ("filter show", "parent ffff:"))]
+                with open(TC_RULES, "a", encoding="utf-8") as f:
+                    f.write(time.strftime(f"== {vm} {dev.group(1)} %F %T\n") + "".join(rules) + "\n")
+        except FileNotFoundError:  # tc is not installed
+            kinds = set()
+        found.append(kinds)
     return found
 
 
@@ -316,6 +324,10 @@ def reload_all(vms, opt):
             result = reload_vm(vm, channels, opt)
             if result == "failed":
                 return 1
+            if result == "shaping":
+                say("Stopped: the next VMs would lose their traffic shaping too. Find out how to put it back,\n"
+                    "or use --ignore-tc to continue without it.")
+                return 1
             done += result == "done"
             skipped += result in ("skipped", "refused")
             refused = {"refused": refused + 1, "done": 0}.get(result, refused)
@@ -365,7 +377,7 @@ def reload_vm(vm, channels, opt):
                                    "Save it to disk, or stop and start it")
             if "<hard_limit" in live:
                 channels = 1  # with parallel channels, the file would count towards the VM's own limit
-        before = shaping(vm)
+        before = shaping(vm, keep=True)
     except (RuntimeError, OSError, ValueError) as e:
         say(f"[SKIPPED]   {vm}: {e}. VM not touched.")
         return "skipped"
@@ -436,7 +448,10 @@ def reload_vm(vm, channels, opt):
         f"{', still paused' if paused else ' pause'}"
         f" (save {t1 - t0:.1f}, load {t2 - t1:.1f}, {size:.1f} GiB, channels {channels})")
     if lost:
-        say(f"[WARNING]   {vm}: traffic shaping is gone ({'; '.join(lost)}). It was set outside libvirt, so put it back.")
+        say(f"[WARNING]   {vm}: traffic shaping is gone ({'; '.join(lost)}). It was set outside libvirt.\n"
+            f"            The old rules are in {TC_RULES}")
+        if quota_ok and not opt["--ignore-tc"]:
+            return "shaping"
     return "done" if quota_ok else "failed"
 
 
@@ -445,13 +460,13 @@ def main():
     sys.stdout = open(sys.stdout.fileno(), "w", encoding="utf-8", errors="replace", closefd=False)
     cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("", [])
     opt = {"--parallel": min(8, os.cpu_count() or 1), "--max": 0, "--min-free": 0,
-           "--keep-thp": False, "--outdated": False, "--force": False}
+           "--keep-thp": False, "--ignore-tc": False, "--outdated": False, "--force": False}
     vms = []
     for x in args:
         k, eq, v = x.partition("=")
         if cmd == "reload" and k in ("--parallel", "--max", "--min-free") and v.isdigit() and int(v) > 0:
             opt[k] = int(v)
-        elif cmd == "reload" and x in ("--keep-thp", "--outdated", "--force"):
+        elif cmd == "reload" and x in ("--keep-thp", "--ignore-tc", "--outdated", "--force"):
             opt[x] = True
         elif not x.startswith("-") or (cmd == "reload" and x == "--all"):
             vms.append(x)
